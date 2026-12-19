@@ -17,6 +17,11 @@ h1{font:700 26px/1.05 "Inter Tight",sans-serif;margin:0}
 button{font:600 16px "Inter Tight",sans-serif;min-height:44px;padding:0 20px;border-radius:10px;border:0;background:var(--blue);color:#fff;cursor:pointer}
 button:focus-visible{outline:3px solid #fff;outline-offset:2px}
 button.off{background:var(--line)}
+.ctrls{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.seg{display:flex;background:var(--line);border-radius:10px;padding:3px}
+.seg[hidden]{display:none}
+.seg button{background:none;color:var(--dim);padding:0 16px;min-height:38px}
+.seg button[aria-pressed=true]{background:var(--blue);color:#fff}
 main{max-width:1240px;margin:0 auto;padding:16px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr))}
 section{background:var(--panel);border-radius:14px;padding:16px}
 h2{font:600 15px "Inter Tight",sans-serif;color:var(--dim);margin:0 0 6px}
@@ -44,7 +49,12 @@ canvas{width:100%;height:56px;display:block;margin-top:10px}
     <h1>SensorViewer</h1>
     <div id="status">Not connected</div>
   </div>
-  <button id="connect">Connect</button>
+  <div class="ctrls">
+    <div class="seg" id="speed" hidden role="group" aria-label="Update speed">
+      <button id="sp0" aria-pressed="true">Normal</button><button id="sp1" aria-pressed="false">Fast</button>
+    </div>
+    <button id="connect">Connect</button>
+  </div>
 </header>
 
 <main>
@@ -168,7 +178,7 @@ async function connect() {
       filters: [{ namePrefix: 'Sensor' }, { services: [ENV] }],
       optionalServices: [ENV, LOG]
     });
-    device.addEventListener('gattserverdisconnected', () => setStatus('Disconnected'));
+    device.addEventListener('gattserverdisconnected', () => { setStatus('Disconnected'); $('speed').hidden = true; modeChar = null; });
     step = 'connecting'; setStatus('Connecting…');
     const gatt = await device.gatt.connect();
     step = 'finding sensor services';
@@ -180,6 +190,14 @@ async function connect() {
     await sub(env, std('2a6d'), handlers.press);
     const names = ['accel', 'gyro', 'mag', 'light', 'sound', 'alert'];
     for (let i = 0; i < names.length; i++) await sub(log, u(i + 1), handlers[names[i]]);
+    modeChar = null;
+    try { // speed switch (only on newer Nano firmware)
+      modeChar = await log.getCharacteristic(u(7));
+      showMode((await modeChar.readValue()).getUint8(0));
+      modeChar.addEventListener('characteristicvaluechanged', e => showMode(e.target.value.getUint8(0)));
+      await modeChar.startNotifications();
+      $('speed').hidden = false;
+    } catch (e) { console.warn('No speed switch', e); }
     setStatus('Connected · live', true);
   } catch (e) {
     const why = (e && (e.message || e.name)) || String(e);
@@ -188,6 +206,17 @@ async function connect() {
 }
 
 $('connect').addEventListener('click', connect);
+
+let modeChar = null;
+function showMode(m) { $('sp0').setAttribute('aria-pressed', m ? 'false' : 'true'); $('sp1').setAttribute('aria-pressed', m ? 'true' : 'false'); }
+async function setMode(m) {
+  if (!modeChar) return;
+  showMode(m);
+  try { await modeChar.writeValue(new Uint8Array([m])); }
+  catch (e) { setStatus('Could not change speed: ' + ((e && e.message) || e), true); }
+}
+$('sp0').addEventListener('click', () => setMode(0));
+$('sp1').addEventListener('click', () => setMode(1));
 axes('accel', [0, 0, 0], 2, 2); axes('gyro', [0, 0, 0], 250, 0);
 const ro = new ResizeObserver(() => Object.keys(hist).forEach(draw)); ro.observe(document.body);
 }
