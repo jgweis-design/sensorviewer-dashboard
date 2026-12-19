@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SensorViewer dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#16191c;--panel:#20252a;--line:#2f363d;--ink:#eef1f3;--dim:#93a0ab;--red:#e8251a;--blue:#3d8bff;--ok:#5fd38d}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow-x:clip;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:16px;border-bottom:1px solid var(--line)}
+h1{font:700 26px/1.05 "Inter Tight",sans-serif;margin:0}
+#status{color:var(--dim);font-size:14px}
+#status.on{color:var(--ok)}
+button{font:600 16px "Inter Tight",sans-serif;min-height:44px;padding:0 20px;border-radius:10px;border:0;background:var(--blue);color:#fff;cursor:pointer}
+button:focus-visible{outline:3px solid #fff;outline-offset:2px}
+button.off{background:var(--line)}
+main{max-width:1240px;margin:0 auto;padding:16px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr))}
+section{background:var(--panel);border-radius:14px;padding:16px}
+h2{font:600 15px "Inter Tight",sans-serif;color:var(--dim);margin:0 0 6px}
+.big{font:700 44px/1.05 "Inter Tight",sans-serif}
+.big small{font-size:18px;color:var(--dim);font-weight:600}
+.sub{color:var(--dim);font-size:14px}
+canvas{width:100%;height:56px;display:block;margin-top:10px}
+.axis{display:grid;grid-template-columns:2em minmax(0,1fr) 5.5em;align-items:center;gap:8px;font-size:15px;margin:6px 0}
+.track{height:10px;background:var(--line);border-radius:5px;position:relative;overflow:hidden}
+.track i{position:absolute;top:0;bottom:0;background:var(--blue);border-radius:5px}
+.axis b{text-align:end;font-weight:500;font-variant-numeric:tabular-nums}
+#compass{grid-row:span 2;display:flex;flex-direction:column;align-items:center}
+#compass svg{width:100%;max-width:300px;height:auto}
+#alert{grid-column:1/-1;display:flex;align-items:center;gap:14px;font:600 20px "Inter Tight",sans-serif}
+#alert .dot{width:22px;height:22px;border-radius:50%;background:var(--line);flex:none}
+#swatch{height:44px;border-radius:10px;margin-top:10px;background:#000;border:1px solid var(--line)}
+#help{max-width:1240px;margin:0 auto;padding:0 16px 32px;color:var(--dim);font-size:14px}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+#needle{transition:transform .3s}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>SensorViewer</h1>
+    <div id="status">Not connected</div>
+  </div>
+  <button id="connect">Connect</button>
+</header>
+
+<main>
+  <section id="alert"><span class="dot" id="adot"></span><span id="atext">No alerts yet</span></section>
+
+  <section id="compass">
+    <h2>Compass heading</h2>
+    <svg viewBox="0 0 200 200" aria-label="Compass">
+      <circle cx="100" cy="100" r="92" fill="none" stroke="#2f363d" stroke-width="6"/>
+      <g fill="#93a0ab" font-family="Inter Tight,sans-serif" font-weight="700" font-size="18" text-anchor="middle">
+        <text x="100" y="30" fill="#e8251a">N</text><text x="176" y="106">E</text>
+        <text x="100" y="184">S</text><text x="24" y="106">W</text>
+      </g>
+      <g id="needle" style="transform-origin:100px 100px">
+        <polygon points="100,34 110,100 90,100" fill="#e8251a"/>
+        <polygon points="100,166 110,100 90,100" fill="#eef1f3"/>
+        <circle cx="100" cy="100" r="6" fill="#16191c"/>
+      </g>
+    </svg>
+    <div class="big" id="heading">--<small>°</small></div>
+    <div class="sub" id="field">Field -- µT</div>
+  </section>
+
+  <section><h2>Temperature</h2><div class="big" id="temp">--<small>°F</small></div><div class="sub" id="tempc">-- °C</div><canvas id="c-temp"></canvas></section>
+  <section><h2>Humidity</h2><div class="big" id="hum">--<small>%</small></div><div class="sub">Relative humidity</div><canvas id="c-hum"></canvas></section>
+  <section><h2>Pressure</h2><div class="big" id="press">--<small>hPa</small></div><div class="sub" id="alt">Altitude -- ft</div><canvas id="c-press"></canvas></section>
+
+  <section><h2>Acceleration (g)</h2><div id="accel"></div><canvas id="c-accel"></canvas></section>
+  <section><h2>Rotation (deg/s)</h2><div id="gyro"></div><canvas id="c-gyro"></canvas></section>
+
+  <section><h2>Light + proximity</h2><div class="big" id="light">--<small>light</small></div>
+    <div id="swatch"></div>
+    <div class="axis"><span>Near</span><span class="track"><i id="proxbar" style="left:0;width:0"></i></span><b id="prox">--</b></div>
+  </section>
+  <section><h2>Sound</h2><div class="big" id="sound">--<small>level</small></div>
+    <div class="axis"><span>Peak</span><span class="track"><i id="peakbar" style="left:0;width:0"></i></span><b id="peak">--</b></div>
+    <canvas id="c-sound"></canvas></section>
+</main>
+
+<p id="help">On iPhone, open this page in the free Bluefy browser (Safari can't use Bluetooth). Tap Connect and choose SensorViewer. The RGB LED on the Nano turns blue once connected.</p>
+
+<script>
+{
+const ENV = 0x181a, LOG = '19b10000-e8f2-537e-4f6c-d104768a1214';
+const u = n => `19b1000${n}-e8f2-537e-4f6c-d104768a1214`;
+const $ = id => document.getElementById(id);
+const dec = new TextDecoder();
+const hist = {}; const N = 120;
+const ALERTS = {shake:['Shake / impact','#e8251a'], loud:['Loud sound','#b04dff'], hot:['Hot','#ffd23a'], humid:['Humid','#2fd6d6'], calibrated:['Compass calibrated','#5fd38d']};
+let device = null;
+
+function push(key, ...vals) {
+  const h = hist[key] ||= vals.map(() => []);
+  vals.forEach((v, i) => { h[i].push(v); if (h[i].length > N) h[i].shift(); });
+  draw(key);
+}
+const COLORS = ['#e8251a', '#5fd38d', '#3d8bff'];
+function draw(key) {
+  const cv = $('c-' + key); if (!cv) return;
+  const w = cv.clientWidth, ht = cv.clientHeight, dpr = devicePixelRatio || 1;
+  cv.width = w * dpr; cv.height = ht * dpr;
+  const g = cv.getContext('2d'); g.scale(dpr, dpr);
+  const all = hist[key].flat(); let lo = Math.min(...all), hi = Math.max(...all);
+  if (hi - lo < 1e-6) { hi += 1; lo -= 1; }
+  hist[key].forEach((s, i) => {
+    g.strokeStyle = hist[key].length > 1 ? COLORS[i] : '#3d8bff'; g.lineWidth = 2; g.beginPath();
+    s.forEach((v, x) => { const px = x / (N - 1) * w, py = ht - 2 - (v - lo) / (hi - lo) * (ht - 4); x ? g.lineTo(px, py) : g.moveTo(px, py); });
+    g.stroke();
+  });
+}
+
+function axes(el, vals, max, d) {
+  $(el).innerHTML = ['X', 'Y', 'Z'].map((a, i) => {
+    const v = vals[i], f = Math.max(-1, Math.min(1, v / max)) * 50;
+    const left = f < 0 ? 50 + f : 50;
+    return `<div class="axis"><span>${a}</span><span class="track"><i style="left:${left}%;width:${Math.abs(f)}%;background:${COLORS[i]}"></i></span><b>${v.toFixed(d)}</b></div>`;
+  }).join('');
+}
+
+const text = v => dec.decode(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+const nums = v => text(v).split(',').map(Number);
+const handlers = {
+  temp: v => { const c = v.getInt16(0, true) / 100; $('temp').innerHTML = (c * 9 / 5 + 32).toFixed(1) + '<small>°F</small>'; $('tempc').textContent = c.toFixed(2) + ' °C'; push('temp', c); },
+  hum: v => { const h = v.getUint16(0, true) / 100; $('hum').innerHTML = h.toFixed(1) + '<small>%</small>'; push('hum', h); },
+  press: v => { const hpa = v.getUint32(0, true) / 1000; const ft = 44330 * (1 - Math.pow(hpa / 1013.25, 0.1903)) * 3.28084;
+    $('press').innerHTML = hpa.toFixed(1) + '<small>hPa</small>'; $('alt').textContent = `Altitude ${ft.toFixed(0)} ft · ${(hpa * 0.02953).toFixed(2)} inHg`; push('press', hpa); },
+  accel: v => { const a = nums(v); axes('accel', a, 2, 2); push('accel', ...a); },
+  gyro: v => { const a = nums(v); axes('gyro', a, 250, 0); push('gyro', ...a); },
+  mag: v => { const [hd, f] = nums(v); $('needle').style.transform = `rotate(${-hd}deg)`; $('heading').innerHTML = hd.toFixed(0) + '<small>°</small>'; $('field').textContent = `Field ${f.toFixed(0)} µT`; },
+  light: v => { const [r, g, b, c, p] = nums(v); const m = Math.max(r, g, b, 1);
+    $('light').innerHTML = c + '<small>light</small>';
+    $('swatch').style.background = `rgb(${r / m * 255 | 0},${g / m * 255 | 0},${b / m * 255 | 0})`;
+    $('prox').textContent = p; $('proxbar').style.width = ((255 - p) / 255 * 100) + '%'; },
+  sound: v => { const [l, pk] = nums(v); $('sound').innerHTML = l + '<small>level</small>'; $('peak').textContent = pk;
+    $('peakbar').style.width = Math.min(100, Math.log10(pk + 1) / 4 * 100) + '%'; push('sound', Math.log10(l + 1)); },
+  alert: v => { const k = text(v).trim(); const [txt, col] = ALERTS[k] || [k === 'none' ? 'No alerts yet' : k, '#2f363d'];
+    $('atext').textContent = k === 'none' ? txt : `${txt} · ${new Date().toLocaleTimeString()}`; $('adot').style.background = col; }
+};
+
+async function sub(service, uuid, fn) {
+  try {
+    const ch = await service.getCharacteristic(uuid);
+    fn(await ch.readValue());
+    ch.addEventListener('characteristicvaluechanged', e => fn(e.target.value));
+    await ch.startNotifications();
+  } catch (e) { console.warn('Characteristic', uuid, e); }
+}
+
+function setStatus(t, on) { $('status').textContent = t; $('status').className = on ? 'on' : ''; $('connect').textContent = on ? 'Disconnect' : 'Connect'; $('connect').className = on ? 'off' : ''; }
+
+async function connect() {
+  if (device?.gatt.connected) { device.gatt.disconnect(); return; }
+  if (!navigator.bluetooth) { setStatus('This browser has no Bluetooth. On iPhone, use the Bluefy app.'); return; }
+  try {
+    setStatus('Choose SensorViewer…');
+    device = await navigator.bluetooth.requestDevice({ filters: [{ name: 'SensorViewer' }], optionalServices: [ENV, LOG] });
+    device.addEventListener('gattserverdisconnected', () => setStatus('Disconnected'));
+    setStatus('Connecting…');
+    const gatt = await device.gatt.connect();
+    const env = await gatt.getPrimaryService(ENV), log = await gatt.getPrimaryService(LOG);
+    await sub(env, 0x2a6e, handlers.temp);
+    await sub(env, 0x2a6f, handlers.hum);
+    await sub(env, 0x2a6d, handlers.press);
+    const names = ['accel', 'gyro', 'mag', 'light', 'sound', 'alert'];
+    for (let i = 0; i < names.length; i++) await sub(log, u(i + 1), handlers[names[i]]);
+    setStatus('Connected · live', true);
+  } catch (e) { setStatus('Not connected: ' + e.message); }
+}
+
+$('connect').addEventListener('click', connect);
+axes('accel', [0, 0, 0], 2, 2); axes('gyro', [0, 0, 0], 250, 0);
+const ro = new ResizeObserver(() => Object.keys(hist).forEach(draw)); ro.observe(document.body);
+}
+</script>
+</body>
+</html>
