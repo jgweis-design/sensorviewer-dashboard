@@ -296,25 +296,58 @@ async function sub(service, uuid, fn) {
   try {
     const ch = await service.getCharacteristic(uuid);
     fn(await ch.readValue());
-    ch.addEventListener('characteristicvaluechanged', e => fn(e.target.value));
+    if (!hooked.has(ch)) { hooked.add(ch); ch.addEventListener('characteristicvaluechanged', e => { lastData = Date.now(); fn(e.target.value); }); }
     await ch.startNotifications();
   } catch (e) { console.warn('Characteristic', uuid, e); }
 }
 
 function setStatus(t, on) { $('status').textContent = t; $('status').className = on ? 'on' : ''; $('connect').textContent = on ? 'Disconnect' : 'Connect'; $('connect').className = on ? 'off' : ''; }
 
+// Watchdog: the phone's Bluetooth stack can silently stop delivering updates while
+// still showing "connected". If nothing arrives for 8 s (the Nano sends several
+// readings a second), drop the link and reconnect, which also refills the gap from history.
+const hooked = new WeakSet();
+let lastData = 0, live = false, userClosed = false, retrying = false;
+setInterval(() => {
+  if (live && device?.gatt.connected && Date.now() - lastData > 8000) {
+    live = false; setStatus('Data stopped · reconnecting…');
+    device.gatt.disconnect();   // fires gattserverdisconnected, which reconnects
+  }
+}, 2000);
+async function reconnect() {
+  if (retrying) return; retrying = true;
+  for (let tries = 1; tries <= 5 && !userClosed; tries++) {
+    setStatus(`Reconnecting… (try ${tries} of 5)`);
+    await new Promise(r => setTimeout(r, 1000 * tries));
+    if (userClosed) break;
+    if (await attach()) { retrying = false; return; }
+  }
+  retrying = false;
+  if (!userClosed) setStatus('Disconnected · tap Connect to try again');
+}
+
 async function connect() {
-  if (device?.gatt.connected) { device.gatt.disconnect(); return; }
+  if (device?.gatt.connected || retrying) { userClosed = true; live = false; device?.gatt.connected && device.gatt.disconnect(); setStatus('Disconnected'); return; }
   if (!navigator.bluetooth) { setStatus('This browser has no Bluetooth. On iPhone, use the Bluefy app.'); return; }
-  let step = 'choosing device';
   try {
     setStatus('Choose SensorViewer…');
     device = await navigator.bluetooth.requestDevice({
       filters: [{ namePrefix: 'Sensor' }, { services: [ENV] }],
       optionalServices: [ENV, LOG]
     });
-    device.addEventListener('gattserverdisconnected', () => { setStatus('Disconnected'); $('speed').hidden = true; $('sleep').hidden = true; modeChar = null; sleepChar = null; });
-    step = 'connecting'; setStatus('Connecting…');
+  } catch (e) { setStatus(`Not connected (while choosing device): ${(e && (e.message || e.name)) || e}`); return; }
+  device.addEventListener('gattserverdisconnected', () => {
+    live = false; $('speed').hidden = true; $('sleep').hidden = true; modeChar = null; sleepChar = null;
+    if (userClosed) setStatus('Disconnected'); else reconnect();
+  });
+  userClosed = false;
+  await attach();
+}
+
+async function attach() {
+  let step = 'connecting';
+  try {
+    setStatus('Connecting…');
     const gatt = await device.gatt.connect();
     step = 'finding sensor services';
     const env = await gatt.getPrimaryService(ENV);
@@ -345,9 +378,12 @@ async function connect() {
       $('sleep').hidden = false;
     } catch (e) { console.warn('No sleep switch', e); }
     setStatus(onPC ? 'Connected · live · on computer power, never sleeps' : 'Connected · live', true);
+    lastData = Date.now(); live = true;
+    return true;
   } catch (e) {
     const why = (e && (e.message || e.name)) || String(e);
     setStatus(`Not connected (while ${step}): ${why}`);
+    return false;
   }
 }
 
