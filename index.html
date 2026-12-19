@@ -52,6 +52,7 @@ button.small{min-height:44px;margin-top:10px;font-size:15px}
   <div>
     <h1>SensorViewer</h1>
     <div id="status">Not connected</div>
+    <div id="uptime" hidden style="color:var(--dim);font-size:13px;margin-top:2px"></div>
   </div>
   <div class="ctrls">
     <div class="seg" id="speed" hidden role="group" aria-label="Update speed">
@@ -301,7 +302,16 @@ async function sub(service, uuid, fn) {
   } catch (e) { console.warn('Characteristic', uuid, e); }
 }
 
-function setStatus(t, on) { $('status').textContent = t; $('status').className = on ? 'on' : ''; $('connect').textContent = on ? 'Disconnect' : 'Connect'; $('connect').className = on ? 'off' : ''; }
+// The button follows the real Bluetooth state (or an attempt in progress), not the status text,
+// so it can't say "Connect" while the link is up (e.g. during history loading or a reconnect).
+let busy = false;
+function syncButton() {
+  const active = !!(device?.gatt.connected) || busy || retrying;
+  $('connect').textContent = active ? 'Disconnect' : 'Connect';
+  $('connect').className = active ? 'off' : '';
+}
+function setStatus(t, on) { $('status').textContent = t; $('status').className = on ? 'on' : ''; syncButton(); }
+setInterval(syncButton, 1000);
 
 // Watchdog: the phone's Bluetooth stack can silently stop delivering updates while
 // still showing "connected". If nothing arrives for 8 s (the Nano sends several
@@ -314,6 +324,19 @@ setInterval(() => {
     device.gatt.disconnect();   // fires gattserverdisconnected, which reconnects
   }
 }, 2000);
+// Nano power-on timer: synced from the Nano every 10 s, counted locally in between
+let upBase = null;
+function setUptime(sec) { upBase = { sec, at: Date.now() }; showUptime(); }
+function showUptime() {
+  const el = $('uptime');
+  if (upBase === null || !live && !retrying && !device?.gatt.connected) { el.hidden = true; return; }
+  let s = upBase.sec + Math.floor((Date.now() - upBase.at) / 1000);
+  const d = Math.floor(s / 86400); s %= 86400;
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, ss = s % 60, p = n => String(n).padStart(2, '0');
+  el.textContent = 'Nano on for ' + (d ? `${d}d ${p(h)}:${p(m)}:${p(ss)}` : h ? `${h}:${p(m)}:${p(ss)}` : `${m}:${p(ss)}`);
+  el.hidden = false;
+}
+setInterval(showUptime, 1000);
 async function reconnect() {
   if (retrying) return; retrying = true;
   for (let tries = 1; tries <= 5 && !userClosed; tries++) {
@@ -327,7 +350,7 @@ async function reconnect() {
 }
 
 async function connect() {
-  if (device?.gatt.connected || retrying) { userClosed = true; live = false; device?.gatt.connected && device.gatt.disconnect(); setStatus('Disconnected'); return; }
+  if (device?.gatt.connected || retrying || busy) { userClosed = true; live = false; device?.gatt.connected && device.gatt.disconnect(); setStatus('Disconnected'); return; }
   if (!navigator.bluetooth) { setStatus('This browser has no Bluetooth. On iPhone, use the Bluefy app.'); return; }
   try {
     setStatus('Choose SensorViewer…');
@@ -345,6 +368,10 @@ async function connect() {
 }
 
 async function attach() {
+  busy = true;
+  try { return await attachInner(); } finally { busy = false; syncButton(); }
+}
+async function attachInner() {
   let step = 'connecting';
   try {
     setStatus('Connecting…');
@@ -377,6 +404,13 @@ async function attach() {
       await sleepChar.startNotifications();
       $('sleep').hidden = false;
     } catch (e) { console.warn('No sleep switch', e); }
+    try { // power-on timer (newer firmware)
+      const upChar = await log.getCharacteristic(u('a'));
+      setUptime((await upChar.readValue()).getUint32(0, true));
+      if (!hooked.has(upChar)) { hooked.add(upChar); upChar.addEventListener('characteristicvaluechanged', e => setUptime(e.target.value.getUint32(0, true))); }
+      await upChar.startNotifications();
+    } catch (e) { console.warn('No uptime', e); }
+    if (userClosed) { device.gatt.connected && device.gatt.disconnect(); setStatus('Disconnected'); return false; }  // Disconnect tapped mid-connect
     setStatus(onPC ? 'Connected · live · on computer power, never sleeps' : 'Connected · live', true);
     lastData = Date.now(); live = true;
     return true;
