@@ -313,15 +313,21 @@ $('sl0').addEventListener('click', () => setSleep(false));
 async function loadHistory(log) {
   let ch;
   try { ch = await log.getCharacteristic(u(8)); } catch (e) { console.warn('No history on this firmware'); return; }
-  const rows = [];
+  const rows = []; let endAt = 0;
   await new Promise(async resolve => {
     const timer = setTimeout(done, 8000);
     function done(end) {
       clearTimeout(timer);
       ch.removeEventListener('characteristicvaluechanged', onPkt);
-      const iv = end ? end.iv / 1000 : 0.5, now = performance.now() / 1000;
+      if (!rows.length) { Object.keys(hist).forEach(draw); return resolve(); }
+      // The Nano's stored minute replaces whatever was on screen from the last connection,
+      // so old and new samples never overlap. Newest stored sample is `age` ms old
+      // (sent by newer firmware; otherwise assume it was just taken).
+      Object.keys(hist).forEach(k => { hist[k] = []; });
+      const iv = end && end.iv ? end.iv / 1000 : 0.5;
+      const newest = (end ? endAt : performance.now() / 1000) - (end && end.age ? end.age / 1000 : 0);
       rows.forEach((r, i) => {
-        const t = now - (rows.length - 1 - i) * iv;
+        const t = newest - (rows.length - 1 - i) * iv;
         const put = (k, ...v) => (hist[k] ||= []).push({ t, v });
         put('temp', r.temp * 9 / 5 + 32); put('hum', r.hum); put('press', r.press);
         put('accel', ...r.a); put('gyro', ...r.g); put('sound', r.sound);
@@ -331,7 +337,7 @@ async function loadHistory(log) {
     }
     function onPkt(e) {
       const v = e.target.value;
-      if (v.getUint8(0) === 2) return done({ n: v.getUint16(1, true), iv: v.getUint16(3, true) });
+      if (v.getUint8(0) === 2) { endAt = performance.now() / 1000; return done({ n: v.getUint16(1, true), iv: v.getUint16(3, true), age: v.byteLength >= 7 ? v.getUint16(5, true) : 0 }); }
       if (v.getUint8(0) !== 1 || v.byteLength < 20) return;
       rows.push({
         temp: v.getInt16(1, true) / 100, hum: v.getUint8(3) / 2, press: v.getUint16(4, true) / 10,
