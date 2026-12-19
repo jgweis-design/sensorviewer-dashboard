@@ -97,6 +97,7 @@ const dec = new TextDecoder();
 const hist = {}; const N = 120;
 const ALERTS = {shake:['Shake / impact','#e8251a'], loud:['Loud sound','#b04dff'], hot:['Hot','#ffd23a'], humid:['Humid','#2fd6d6'], calibrated:['Compass calibrated','#5fd38d']};
 let device = null;
+let needleAngle = null; // unwrapped so the needle takes the short way across 0/360
 
 function push(key, ...vals) {
   const h = hist[key] ||= vals.map(() => []);
@@ -135,7 +136,7 @@ const handlers = {
     $('press').innerHTML = hpa.toFixed(1) + '<small>hPa</small>'; $('alt').textContent = `Altitude ${ft.toFixed(0)} ft · ${(hpa * 0.02953).toFixed(2)} inHg`; push('press', hpa); },
   accel: v => { const a = nums(v); axes('accel', a, 2, 2); push('accel', ...a); },
   gyro: v => { const a = nums(v); axes('gyro', a, 250, 0); push('gyro', ...a); },
-  mag: v => { const [hd, f] = nums(v); $('needle').style.transform = `rotate(${-hd}deg)`; $('heading').innerHTML = hd.toFixed(0) + '<small>°</small>'; $('field').textContent = `Field ${f.toFixed(0)} µT`; },
+  mag: v => { const [hd, f] = nums(v); if (needleAngle === null) needleAngle = -hd; else needleAngle += ((((-hd - needleAngle) % 360) + 540) % 360) - 180; $('needle').style.transform = `rotate(${needleAngle}deg)`; $('heading').innerHTML = hd.toFixed(0) + '<small>°</small>'; $('field').textContent = `Field ${f.toFixed(0)} µT`; },
   light: v => { const [r, g, b, c, p] = nums(v); const m = Math.max(r, g, b, 1);
     $('light').innerHTML = c + '<small>light</small>';
     $('swatch').style.background = `rgb(${r / m * 255 | 0},${g / m * 255 | 0},${b / m * 255 | 0})`;
