@@ -88,7 +88,9 @@ canvas{width:100%;height:56px;display:block;margin-top:10px}
 
 <script>
 {
-const ENV = 0x181a, LOG = '19b10000-e8f2-537e-4f6c-d104768a1214';
+// Full 128-bit UUID strings: some iOS Bluetooth browsers reject short numeric ids
+const std = n => `0000${n}-0000-1000-8000-00805f9b34fb`;
+const ENV = std('181a'), LOG = '19b10000-e8f2-537e-4f6c-d104768a1214';
 const u = n => `19b1000${n}-e8f2-537e-4f6c-d104768a1214`;
 const $ = id => document.getElementById(id);
 const dec = new TextDecoder();
@@ -158,20 +160,30 @@ function setStatus(t, on) { $('status').textContent = t; $('status').className =
 async function connect() {
   if (device?.gatt.connected) { device.gatt.disconnect(); return; }
   if (!navigator.bluetooth) { setStatus('This browser has no Bluetooth. On iPhone, use the Bluefy app.'); return; }
+  let step = 'choosing device';
   try {
     setStatus('Choose SensorViewer…');
-    device = await navigator.bluetooth.requestDevice({ filters: [{ name: 'SensorViewer' }], optionalServices: [ENV, LOG] });
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'Sensor' }, { services: [ENV] }],
+      optionalServices: [ENV, LOG]
+    });
     device.addEventListener('gattserverdisconnected', () => setStatus('Disconnected'));
-    setStatus('Connecting…');
+    step = 'connecting'; setStatus('Connecting…');
     const gatt = await device.gatt.connect();
-    const env = await gatt.getPrimaryService(ENV), log = await gatt.getPrimaryService(LOG);
-    await sub(env, 0x2a6e, handlers.temp);
-    await sub(env, 0x2a6f, handlers.hum);
-    await sub(env, 0x2a6d, handlers.press);
+    step = 'finding sensor services';
+    const env = await gatt.getPrimaryService(ENV);
+    const log = await gatt.getPrimaryService(LOG);
+    step = 'starting live updates';
+    await sub(env, std('2a6e'), handlers.temp);
+    await sub(env, std('2a6f'), handlers.hum);
+    await sub(env, std('2a6d'), handlers.press);
     const names = ['accel', 'gyro', 'mag', 'light', 'sound', 'alert'];
     for (let i = 0; i < names.length; i++) await sub(log, u(i + 1), handlers[names[i]]);
     setStatus('Connected · live', true);
-  } catch (e) { setStatus('Not connected: ' + e.message); }
+  } catch (e) {
+    const why = (e && (e.message || e.name)) || String(e);
+    setStatus(`Not connected (while ${step}): ${why}`);
+  }
 }
 
 $('connect').addEventListener('click', connect);
