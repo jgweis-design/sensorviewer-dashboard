@@ -41,6 +41,10 @@ canvas{width:100%;height:130px;display:block;margin-top:10px}
 #help{max-width:1240px;margin:0 auto;padding:0 16px 32px;color:var(--dim);font-size:14px}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 #needle{transition:transform .3s}
+.lvl{display:grid;grid-template-columns:minmax(0,150px) minmax(0,1fr);gap:16px;align-items:center}
+.lvl svg{width:100%;height:auto}
+#bubble{transition:cx .15s,cy .15s}
+button.small{min-height:44px;margin-top:10px;font-size:15px}
 </style>
 </head>
 <body>
@@ -92,6 +96,28 @@ canvas{width:100%;height:130px;display:block;margin-top:10px}
     <div id="swatch"></div>
     <div class="axis"><span>Near</span><span class="track"><i id="proxbar" style="left:0;width:0"></i></span><b id="prox">--</b></div>
   </section>
+  <section id="level"><h2>Level + protractor</h2>
+    <div class="lvl">
+      <svg viewBox="0 0 120 120" aria-label="Bubble level">
+        <circle cx="60" cy="60" r="56" fill="#16191c" stroke="#2f363d" stroke-width="3"/>
+        <line x1="60" y1="6" x2="60" y2="114" stroke="#2f363d"/><line x1="6" y1="60" x2="114" y2="60" stroke="#2f363d"/>
+        <circle cx="60" cy="60" r="12" fill="none" stroke="#93a0ab" stroke-width="1.5"/>
+        <circle id="bubble" cx="60" cy="60" r="9" fill="#5fd38d"/>
+      </svg>
+      <div>
+        <div class="big" id="tilt">--<small>°</small></div>
+        <div class="sub" id="pr">Pitch -- · Roll --</div>
+        <button id="lvlzero" class="off small">Zero here</button>
+      </div>
+    </div>
+  </section>
+  <section id="altimeter"><h2>Altimeter</h2>
+    <div class="big" id="altft">--<small>ft</small></div>
+    <div class="sub" id="altchg">Tap Zero to measure elevation change</div>
+    <div class="sub" id="climb">Climb -- ft/min</div>
+    <button id="altzero" class="off small">Zero here</button>
+    <canvas id="c-alti"></canvas>
+  </section>
   <section><h2>Sound</h2><div class="big" id="sound">--<small>level</small></div>
     <div class="axis"><span>Peak</span><span class="track"><i id="peakbar" style="left:0;width:0"></i></span><b id="peak">--</b></div>
     <canvas id="c-sound"></canvas></section>
@@ -121,8 +147,37 @@ const CHARTS = {
   press: { unit: 'hPa' },
   accel: { unit: 'g', zero: true },
   gyro:  { unit: '°/s', zero: true },
-  sound: { unit: 'level', log: true }
+  sound: { unit: 'level', log: true },
+  alti:  { unit: 'ft' }
 };
+const toFt = hpa => 44330 * (1 - Math.pow(hpa / 1013.25, 0.1903)) * 3.28084;
+
+// Level / protractor from the accelerometer (smoothed). Zero makes it measure relative to that surface.
+let lvl = null, lvlZero = { p: 0, r: 0 };
+const wrap = a => ((a + 540) % 360) - 180;
+function updateLevel([x, y, z]) {
+  const r = Math.atan2(y, z) * 180 / Math.PI, p = Math.atan2(-x, Math.hypot(y, z)) * 180 / Math.PI;
+  if (!lvl) lvl = { p, r }; else { lvl.p += (p - lvl.p) * 0.3; lvl.r = wrap(lvl.r + wrap(r - lvl.r) * 0.3); }
+  const dp = lvl.p - lvlZero.p, dr = wrap(lvl.r - lvlZero.r), tilt = Math.hypot(dp, dr);
+  $('tilt').innerHTML = tilt.toFixed(1) + '<small>°</small>';
+  $('pr').textContent = `Pitch ${dp.toFixed(1)}° · Roll ${dr.toFixed(1)}°`;
+  const k = 44 / 20, cl = v => Math.max(-44, Math.min(44, v * k)); // 20° = edge
+  const b = $('bubble'); b.setAttribute('cx', 60 - cl(dr)); b.setAttribute('cy', 60 + cl(dp));
+  b.setAttribute('fill', tilt < 0.5 ? '#5fd38d' : tilt < 2 ? '#ffd23a' : '#3d8bff');
+}
+
+// Altimeter from pressure: altitude, change since Zero, and climb rate over the last 30 s
+let altZero = null, altSm = null; const altLog = [];
+function updateAlt(hpa) {
+  const ft = toFt(hpa), now = performance.now() / 1000;
+  altSm = altSm === null ? ft : altSm + (ft - altSm) * 0.3;
+  altLog.push({ t: now, a: altSm }); while (altLog.length && altLog[0].t < now - 30) altLog.shift();
+  $('altft').innerHTML = altSm.toFixed(0) + '<small>ft</small>';
+  if (altZero !== null) { const c = altSm - altZero; $('altchg').textContent = `Change ${c >= 0 ? '+' : ''}${c.toFixed(1)} ft since zero`; }
+  const o = altLog[0], dt = now - o.t;
+  if (dt > 5) { const rate = (altSm - o.a) / dt * 60; $('climb').textContent = `Climb ${rate >= 0 ? '+' : ''}${rate.toFixed(0)} ft/min`; }
+  push('alti', altSm);
+}
 function push(key, ...vals) {
   const h = hist[key] ||= [];
   const now = performance.now() / 1000;
@@ -209,8 +264,8 @@ const handlers = {
   temp: v => { const c = v.getInt16(0, true) / 100; $('temp').innerHTML = (c * 9 / 5 + 32).toFixed(1) + '<small>°F</small>'; $('tempc').textContent = c.toFixed(2) + ' °C'; push('temp', c * 9 / 5 + 32); },
   hum: v => { const h = v.getUint16(0, true) / 100; $('hum').innerHTML = h.toFixed(1) + '<small>%</small>'; push('hum', h); },
   press: v => { const hpa = v.getUint32(0, true) / 1000; const ft = 44330 * (1 - Math.pow(hpa / 1013.25, 0.1903)) * 3.28084;
-    $('press').innerHTML = hpa.toFixed(1) + '<small>hPa</small>'; $('alt').textContent = `Altitude ${ft.toFixed(0)} ft · ${(hpa * 0.02953).toFixed(2)} inHg`; push('press', hpa); },
-  accel: v => { const a = nums(v); axes('accel', a, 2, 2); push('accel', ...a); },
+    $('press').innerHTML = hpa.toFixed(1) + '<small>hPa</small>'; $('alt').textContent = `Altitude ${ft.toFixed(0)} ft · ${(hpa * 0.02953).toFixed(2)} inHg`; push('press', hpa); updateAlt(hpa); },
+  accel: v => { const a = nums(v); axes('accel', a, 2, 2); push('accel', ...a); updateLevel(a); },
   gyro: v => { const a = nums(v); axes('gyro', a, 250, 0); push('gyro', ...a); },
   mag: v => { const [hd, f] = nums(v); if (needleAngle === null) needleAngle = -hd; else needleAngle += ((((-hd - needleAngle) % 360) + 540) % 360) - 180; $('needle').style.transform = `rotate(${needleAngle}deg)`; $('heading').innerHTML = hd.toFixed(0) + '<small>°</small>'; $('field').textContent = `Field ${f.toFixed(0)} µT`; },
   light: v => { const [r, g, b, c, p] = nums(v); const m = Math.max(r, g, b, 1);
@@ -333,7 +388,7 @@ async function loadHistory(log) {
       rows.forEach((r, i) => {
         const t = newest - (rows.length - 1 - i) * iv;
         const put = (k, ...v) => (hist[k] ||= []).push({ t, v });
-        put('temp', r.temp * 9 / 5 + 32); put('hum', r.hum); put('press', r.press);
+        put('temp', r.temp * 9 / 5 + 32); put('hum', r.hum); put('press', r.press); put('alti', toFt(r.press));
         put('accel', ...r.a); put('gyro', ...r.g); put('sound', r.sound);
       });
       Object.keys(hist).forEach(draw);
@@ -375,6 +430,13 @@ async function loadHistory(log) {
   });
 }
 
+$('lvlzero').addEventListener('click', () => {
+  if (!lvl) return;
+  const atZero = Math.abs(lvl.p - lvlZero.p) < 0.5 && Math.abs(wrap(lvl.r - lvlZero.r)) < 0.5;
+  lvlZero = atZero ? { p: 0, r: 0 } : { ...lvl };   // tap again while still at zero = back to true level
+  $('lvlzero').textContent = atZero ? 'Zero here' : 'Zeroed · tap to reset';
+});
+$('altzero').addEventListener('click', () => { if (altSm !== null) { altZero = altSm; $('altchg').textContent = 'Change +0.0 ft since zero'; } });
 $('sp0').addEventListener('click', () => setMode(0));
 $('sp1').addEventListener('click', () => setMode(1));
 axes('accel', [0, 0, 0], 2, 2); axes('gyro', [0, 0, 0], 250, 0);
