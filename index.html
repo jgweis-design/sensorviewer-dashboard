@@ -53,6 +53,9 @@ canvas{width:100%;height:130px;display:block;margin-top:10px}
     <div class="seg" id="speed" hidden role="group" aria-label="Update speed">
       <button id="sp0" aria-pressed="true">Normal</button><button id="sp1" aria-pressed="false">Fast</button>
     </div>
+    <div class="seg" id="sleep" hidden role="group" aria-label="Sleep when idle">
+      <button id="sl1" aria-pressed="true">Sleep on</button><button id="sl0" aria-pressed="false">Sleep off</button>
+    </div>
     <button id="connect">Connect</button>
   </div>
 </header>
@@ -241,12 +244,15 @@ async function connect() {
       filters: [{ namePrefix: 'Sensor' }, { services: [ENV] }],
       optionalServices: [ENV, LOG]
     });
-    device.addEventListener('gattserverdisconnected', () => { setStatus('Disconnected'); $('speed').hidden = true; modeChar = null; });
+    device.addEventListener('gattserverdisconnected', () => { setStatus('Disconnected'); $('speed').hidden = true; $('sleep').hidden = true; modeChar = null; sleepChar = null; });
     step = 'connecting'; setStatus('Connecting…');
     const gatt = await device.gatt.connect();
     step = 'finding sensor services';
     const env = await gatt.getPrimaryService(ENV);
     const log = await gatt.getPrimaryService(LOG);
+    step = 'loading history';
+    setStatus('Loading the last minute of readings…');
+    await loadHistory(log);
     step = 'starting live updates';
     await sub(env, std('2a6e'), handlers.temp);
     await sub(env, std('2a6f'), handlers.hum);
@@ -261,7 +267,15 @@ async function connect() {
       await modeChar.startNotifications();
       $('speed').hidden = false;
     } catch (e) { console.warn('No speed switch', e); }
-    setStatus('Connected · live', true);
+    sleepChar = null;
+    try { // sleep switch (newer firmware)
+      sleepChar = await log.getCharacteristic(u(9));
+      showSleep((await sleepChar.readValue()).getUint8(0));
+      sleepChar.addEventListener('characteristicvaluechanged', e => showSleep(e.target.value.getUint8(0)));
+      await sleepChar.startNotifications();
+      $('sleep').hidden = false;
+    } catch (e) { console.warn('No sleep switch', e); }
+    setStatus(onPC ? 'Connected · live · on computer power, never sleeps' : 'Connected · live', true);
   } catch (e) {
     const why = (e && (e.message || e.name)) || String(e);
     setStatus(`Not connected (while ${step}): ${why}`);
@@ -278,6 +292,63 @@ async function setMode(m) {
   try { await modeChar.writeValue(new Uint8Array([m])); }
   catch (e) { setStatus('Could not change speed: ' + ((e && e.message) || e), true); }
 }
+// Sleep switch: bit 0 = sleep allowed, bit 1 = Nano is on computer USB (never sleeps then)
+let sleepChar = null, onPC = false;
+function showSleep(b) {
+  const on = !!(b & 1); onPC = !!(b & 2);
+  $('sl1').setAttribute('aria-pressed', on ? 'true' : 'false');
+  $('sl0').setAttribute('aria-pressed', on ? 'false' : 'true');
+  $('sl1').textContent = onPC && on ? 'Sleep on (paused on PC)' : 'Sleep on';
+}
+async function setSleep(on) {
+  if (!sleepChar) return;
+  showSleep((on ? 1 : 0) | (onPC ? 2 : 0));
+  try { await sleepChar.writeValue(new Uint8Array([on ? 1 : 0])); }
+  catch (e) { setStatus('Could not change sleep: ' + ((e && e.message) || e), true); }
+}
+$('sl1').addEventListener('click', () => setSleep(true));
+$('sl0').addEventListener('click', () => setSleep(false));
+
+// History backfill: the Nano sends one 20-byte packet per stored sample (oldest first), then an end packet
+async function loadHistory(log) {
+  let ch;
+  try { ch = await log.getCharacteristic(u(8)); } catch (e) { console.warn('No history on this firmware'); return; }
+  const rows = [];
+  await new Promise(async resolve => {
+    const timer = setTimeout(done, 8000);
+    function done(end) {
+      clearTimeout(timer);
+      ch.removeEventListener('characteristicvaluechanged', onPkt);
+      const iv = end ? end.iv / 1000 : 0.5, now = performance.now() / 1000;
+      rows.forEach((r, i) => {
+        const t = now - (rows.length - 1 - i) * iv;
+        const put = (k, ...v) => (hist[k] ||= []).push({ t, v });
+        put('temp', r.temp * 9 / 5 + 32); put('hum', r.hum); put('press', r.press);
+        put('accel', ...r.a); put('gyro', ...r.g); put('sound', r.sound);
+      });
+      Object.keys(hist).forEach(draw);
+      resolve();
+    }
+    function onPkt(e) {
+      const v = e.target.value;
+      if (v.getUint8(0) === 2) return done({ n: v.getUint16(1, true), iv: v.getUint16(3, true) });
+      if (v.getUint8(0) !== 1 || v.byteLength < 20) return;
+      rows.push({
+        temp: v.getInt16(1, true) / 100, hum: v.getUint8(3) / 2, press: v.getUint16(4, true) / 10,
+        a: [6, 8, 10].map(o => v.getInt16(o, true) / 1000),
+        g: [12, 14, 16].map(o => v.getInt16(o, true) / 10),
+        sound: v.getUint16(18, true)
+      });
+      setStatus(`Loading the last minute of readings… ${rows.length}`);
+    }
+    try {
+      ch.addEventListener('characteristicvaluechanged', onPkt);
+      await ch.startNotifications();
+      await ch.writeValue(new Uint8Array([1]));
+    } catch (e) { console.warn('History request failed', e); done(); }
+  });
+}
+
 $('sp0').addEventListener('click', () => setMode(0));
 $('sp1').addEventListener('click', () => setMode(1));
 axes('accel', [0, 0, 0], 2, 2); axes('gyro', [0, 0, 0], 250, 0);
