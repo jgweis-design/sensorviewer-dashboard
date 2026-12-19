@@ -140,7 +140,7 @@ let needleAngle = null; // unwrapped so the needle takes the short way across 0/
 
 // Each graph keeps the last WINDOW seconds of samples with their arrival time,
 // so the time axis stays correct whatever speed the Nano is sending at.
-const WINDOW = 60; // seconds shown on every graph
+const WINDOW = 600; // seconds shown on every graph (10 minutes)
 const CHARTS = {
   temp:  { unit: '°F' },
   hum:   { unit: '%' },
@@ -182,9 +182,12 @@ function push(key, ...vals) {
   const h = hist[key] ||= [];
   const now = performance.now() / 1000;
   h.push({ t: now, v: vals });
-  while (h.length && h[0].t < now - WINDOW - 1) h.shift();
-  draw(key);
+  let cut = 0; while (cut < h.length && h[cut].t < now - WINDOW - 1) cut++;
+  if (cut) h.splice(0, cut);
+  dirty.add(key);   // redrawn on the next frame tick, so fast mode doesn't redraw 10x a second per graph
 }
+const dirty = new Set();
+setInterval(() => { dirty.forEach(draw); dirty.clear(); }, 250);
 const COLORS = ['#e8251a', '#5fd38d', '#3d8bff'];
 function niceStep(range, count) {
   const raw = range / count, p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
@@ -204,8 +207,18 @@ function draw(key) {
   const L = 46, R = 6, T = 16, B = 18, pw = w - L - R, ph = ht - T - B;
   const tf = cfg.log ? x => Math.log10(Math.max(0, x) + 1) : x => x;
   const now = performance.now() / 1000;
-  const all = h.flatMap(s => s.v).map(tf);
-  let lo = Math.min(...all), hi = Math.max(...all);
+  // 10 minutes can be thousands of samples: plot about 2 per pixel, keeping each bucket's min and max so spikes still show
+  const stride = Math.max(1, Math.floor(h.length / (pw * 2)));
+  const pts = [];
+  for (let j = 0; j < h.length; j += stride) {
+    const end = Math.min(h.length, j + stride), n0 = h[j].v.length;
+    if (stride === 1) { pts.push(h[j]); continue; }
+    const mn = Array(n0).fill(Infinity), mx = Array(n0).fill(-Infinity);
+    for (let q = j; q < end; q++) for (let i = 0; i < n0; i++) { const x = h[q].v[i]; if (x < mn[i]) mn[i] = x; if (x > mx[i]) mx[i] = x; }
+    pts.push({ t: h[j].t, v: mn }, { t: h[end - 1].t, v: mx });
+  }
+  let lo = Infinity, hi = -Infinity;
+  for (const s of pts) for (const x of s.v) { const y = tf(x); if (y < lo) lo = y; if (y > hi) hi = y; }
   if (cfg.zero) { const m = Math.max(Math.abs(lo), Math.abs(hi), 1e-3); lo = -m; hi = m; }
   if (hi - lo < 1e-6) { const pad = Math.max(Math.abs(hi) * 0.01, 0.5); hi += pad; lo -= pad; }
   const pad = (hi - lo) * 0.08; if (!cfg.zero) { hi += pad; lo -= pad; }
@@ -232,7 +245,8 @@ function draw(key) {
   g.fillText(cfg.unit + (cfg.log ? ' (log)' : ''), 0, 11);
   // time axis
   g.textBaseline = 'bottom';
-  [[-WINDOW, `−${WINDOW} s`, 'left'], [-WINDOW / 2, `−${WINDOW / 2} s`, 'center'], [0, 'now', 'right']].forEach(([s, label, align]) => {
+  const lab = s => s >= 120 ? `−${s / 60} min` : `−${s} s`;
+  [[-WINDOW, lab(WINDOW), 'left'], [-WINDOW / 2, lab(WINDOW / 2), 'center'], [0, 'now', 'right']].forEach(([s, label, align]) => {
     const x = L + (1 + s / WINDOW) * pw;
     g.strokeStyle = '#2f363d'; g.beginPath(); g.moveTo(Math.round(x) + 0.5, T); g.lineTo(Math.round(x) + 0.5, T + ph); g.stroke();
     g.textAlign = align; g.fillText(label, x, ht);
@@ -241,8 +255,8 @@ function draw(key) {
   g.save(); g.beginPath(); g.rect(L, T - 1, pw, ph + 2); g.clip();
   const n = h[0].v.length;
   for (let i = 0; i < n; i++) {
-    g.strokeStyle = n > 1 ? COLORS[i] : '#3d8bff'; g.lineWidth = 2; g.lineJoin = 'round'; g.beginPath();
-    h.forEach((s, j) => { const px = X(s.t), py = Y(tf(s.v[i])); j ? g.lineTo(px, py) : g.moveTo(px, py); });
+    g.strokeStyle = n > 1 ? COLORS[i] : '#3d8bff'; g.lineWidth = stride > 1 ? 1.5 : 2; g.lineJoin = 'round'; g.beginPath();
+    pts.forEach((s, j) => { const px = X(s.t), py = Y(tf(s.v[i])); j ? g.lineTo(px, py) : g.moveTo(px, py); });
     g.stroke();
   }
   g.restore();
@@ -306,7 +320,7 @@ async function connect() {
     const env = await gatt.getPrimaryService(ENV);
     const log = await gatt.getPrimaryService(LOG);
     step = 'loading history';
-    setStatus('Loading the last minute of readings…');
+    setStatus('Loading saved readings…');
     await loadHistory(log);
     step = 'starting live updates';
     await sub(env, std('2a6e'), handlers.temp);
@@ -370,7 +384,10 @@ async function loadHistory(log) {
   try { ch = await log.getCharacteristic(u(8)); } catch (e) { console.warn('No history on this firmware'); return; }
   const rows = [], raw = []; let endAt = 0;
   await new Promise(async resolve => {
-    const timer = setTimeout(done, 8000);
+    // Up to 10 minutes (1200 samples) can take several seconds, so only give up
+    // after 4 s with no packets at all, not after a fixed total time.
+    let timer = setTimeout(done, 4000);
+    const kick = () => { clearTimeout(timer); timer = setTimeout(done, 4000); };
     function done(end) {
       clearTimeout(timer);
       ch.removeEventListener('characteristicvaluechanged', onPkt);
@@ -414,7 +431,12 @@ async function loadHistory(log) {
     function onPkt(e) {
       const src = e.target.value;
       const v = new DataView(src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength));
-      if (v.byteLength === 20) { raw.push(v); setStatus(`Loading the last minute of readings… ${raw.length}`); return; }
+      kick();
+      if (v.byteLength === 20) {
+        raw.push(v);
+        if (raw.length % 20 === 0) setStatus(`Loading saved readings… ${Math.round(raw.length / 2 / 60 * 10) / 10} of up to 10 min`);
+        return;
+      }
       if ((v.byteLength === 5 || v.byteLength === 7) && v.getUint8(0) === 2) {
         endAt = performance.now() / 1000;
         const fresh = v.byteLength === 7;
