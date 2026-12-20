@@ -516,32 +516,42 @@ async function loadHistory(log) {
     const end = first.end;
     if (end && end.len === 11) {
       const rows = new Map();
-      const newest = end.newest, oldest = newest - end.n + 1;
+      let newest = end.newest, ref = end;
+      const oldest = newest - end.n + 1;
       number(first.pkts, newest + 1, rows);
-      // ask again for whatever went missing, a few rounds at most
-      for (let round = 0; round < 4; round++) {
+      const rangeReq = (start, count) => { const q = new Uint8Array(7), d = new DataView(q.buffer);
+        d.setUint8(0, 3); d.setUint32(1, start, true); d.setUint16(5, Math.min(count, 65535), true); return q; };
+      // Ask again for whatever went missing, then fetch anything recorded while we were asking,
+      // so there is no hole between the saved readings and the live ones. A few rounds at most.
+      for (let round = 0; round < 6; round++) {
         const gaps = [];
         for (let i = oldest; i <= newest; i++) {
           if (rows.has(i)) continue;
           // merge gaps that are close together: re-sending a few good samples is cheaper than an extra round trip
           const g = gaps[gaps.length - 1];
-          if (g && i - (g[0] + g[1]) <= 12) g[1] = i - g[0] + 1; else gaps.push([i, 1]);
+          if (g && i - (g[0] + g[1]) <= 40) g[1] = i - g[0] + 1; else gaps.push([i, 1]);
         }
-        if (!gaps.length) break;
-        console.log(`History: ${rows.size} of ${end.n} arrived, asking again for ${gaps.length} gap(s)`);
-        setStatus(`Loading saved readings… filling ${gaps.reduce((s, g) => s + g[1], 0)} missed`);
-        for (const [start, count] of gaps) {
-          const req = new Uint8Array(7); const dvq = new DataView(req.buffer);
-          dvq.setUint8(0, 3); dvq.setUint32(1, start, true); dvq.setUint16(5, count, true);
-          const r = await pass(req);
-          if (!r.end) break;
-          number(r.pkts, start + count, rows);
+        if (gaps.length) {
+          console.log(`History: ${rows.size} of ${newest - oldest + 1} arrived, asking again for ${gaps.length} gap(s)`);
+          setStatus(`Loading saved readings… filling ${gaps.reduce((s, g) => s + g[1], 0)} missed`);
+          for (const [start, count] of gaps) {
+            const r = await pass(rangeReq(start, count));
+            if (!r.end) break;
+            number(r.pkts, start + count, rows);
+          }
         }
+        // catch up to the newest reading
+        const tail = await pass(rangeReq(newest + 1, 65535));
+        if (!tail.end || tail.end.len !== 11) break;
+        number(tail.pkts, tail.end.newest + 1, rows);
+        const added = tail.end.newest - newest;
+        newest = tail.end.newest; ref = tail.end;
+        if (!gaps.length && added <= 2 && tail.pkts.length >= added) break;   // complete and up to date
       }
-      const tNewest = end.at - end.age / 1000, iv = end.iv / 1000;
+      const tNewest = ref.at - ref.age / 1000, iv = ref.iv / 1000;
       placed = [...rows.entries()].filter(([i]) => i >= oldest && i <= newest).sort((x, y) => x[0] - y[0])
         .map(([i, r]) => ({ t: tNewest - (newest - i) * iv, r }));
-      console.log(`History: placed ${placed.length} of ${end.n} samples`);
+      console.log(`History: placed ${placed.length} of ${newest - oldest + 1} samples`);
     } else {
       // older firmware: no numbers, so assume nothing was lost and space them evenly
       const fresh = end ? end.len === 7 : !first.pkts.every(r => r.getUint8(0) === 1);
