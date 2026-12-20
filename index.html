@@ -61,6 +61,9 @@ button.small{min-height:44px;margin-top:10px;font-size:15px}
     <div class="seg" id="sleep" hidden role="group" aria-label="Sleep when idle">
       <button id="sl1" aria-pressed="true">Sleep on</button><button id="sl0" aria-pressed="false">Sleep off</button>
     </div>
+    <div class="seg" id="dim" hidden role="group" aria-label="Dim the screen after 30 seconds idle">
+      <button id="dm1" aria-pressed="true">Dim 30 s</button><button id="dm0" aria-pressed="false">Dim off</button>
+    </div>
     <button id="connect">Connect</button>
   </div>
 </header>
@@ -360,7 +363,7 @@ async function connect() {
     });
   } catch (e) { setStatus(`Not connected (while choosing device): ${(e && (e.message || e.name)) || e}`); return; }
   device.addEventListener('gattserverdisconnected', () => {
-    live = false; $('speed').hidden = true; $('sleep').hidden = true; modeChar = null; sleepChar = null;
+    live = false; $('speed').hidden = true; $('sleep').hidden = true; $('dim').hidden = true; modeChar = null; sleepChar = null;
     if (userClosed) setStatus('Disconnected'); else reconnect();
   });
   userClosed = false;
@@ -402,7 +405,7 @@ async function attachInner() {
       showSleep((await sleepChar.readValue()).getUint8(0));
       sleepChar.addEventListener('characteristicvaluechanged', e => showSleep(e.target.value.getUint8(0)));
       await sleepChar.startNotifications();
-      $('sleep').hidden = false;
+      $('sleep').hidden = false; $('dim').hidden = false;
     } catch (e) { console.warn('No sleep switch', e); }
     try { // power-on timer (newer firmware)
       const upChar = await log.getCharacteristic(u('a'));
@@ -433,18 +436,25 @@ async function setMode(m) {
 }
 // Sleep switch: bit 0 = sleep allowed, bit 1 = Nano is on computer USB (never sleeps then)
 let sleepChar = null, onPC = false;
+let sleepOn = true, dimOn = true;
 function showSleep(b) {
-  const on = !!(b & 1); onPC = !!(b & 2);
+  const on = !!(b & 1); onPC = !!(b & 2); sleepOn = on; dimOn = !!(b & 4);
+  $('dm1').setAttribute('aria-pressed', dimOn ? 'true' : 'false');
+  $('dm0').setAttribute('aria-pressed', dimOn ? 'false' : 'true');
   $('sl1').setAttribute('aria-pressed', on ? 'true' : 'false');
   $('sl0').setAttribute('aria-pressed', on ? 'false' : 'true');
   $('sl1').textContent = onPC && on ? 'Sleep on (paused on PC)' : 'Sleep on';
 }
-async function setSleep(on) {
+// Writes: bit 0 = sleep allowed, bit 2 = dim allowed, bit 3 = "bit 2 is included"
+async function writeSettings(sleep, dim) {
   if (!sleepChar) return;
-  showSleep((on ? 1 : 0) | (onPC ? 2 : 0));
-  try { await sleepChar.writeValue(new Uint8Array([on ? 1 : 0])); }
-  catch (e) { setStatus('Could not change sleep: ' + ((e && e.message) || e), true); }
+  showSleep((sleep ? 1 : 0) | (onPC ? 2 : 0) | (dim ? 4 : 0));
+  try { await sleepChar.writeValue(new Uint8Array([(sleep ? 1 : 0) | (dim ? 4 : 0) | 8])); }
+  catch (e) { setStatus('Could not change setting: ' + ((e && e.message) || e), true); }
 }
+const setSleep = on => writeSettings(on, dimOn);
+$('dm1').addEventListener('click', () => writeSettings(sleepOn, true));
+$('dm0').addEventListener('click', () => writeSettings(sleepOn, false));
 $('sl1').addEventListener('click', () => setSleep(true));
 $('sl0').addEventListener('click', () => setSleep(false));
 
