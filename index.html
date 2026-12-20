@@ -134,7 +134,7 @@ const ENV = std('181a'), LOG = '19b10000-e8f2-537e-4f6c-d104768a1214';
 const u = n => `19b1000${n}-e8f2-537e-4f6c-d104768a1214`;
 const $ = id => document.getElementById(id);
 const dec = new TextDecoder();
-const hist = {};
+const hist = {}; window.svHist = hist; // (exposed for debugging)
 const ALERTS = {shake:['Shake / impact','#e8251a'], loud:['Loud sound','#b04dff'], hot:['Hot','#ffd23a'], humid:['Humid','#2fd6d6'], calibrated:['Compass calibrated','#5fd38d']};
 let device = null;
 let needleAngle = null; // unwrapped so the needle takes the short way across 0/360
@@ -448,78 +448,120 @@ async function setSleep(on) {
 $('sl1').addEventListener('click', () => setSleep(true));
 $('sl0').addEventListener('click', () => setSleep(false));
 
-// History backfill: the Nano sends one 20-byte packet per stored sample (oldest first), then an end packet
+// History backfill: the Nano sends one 20-byte packet per stored sample (oldest first), then an end packet.
+// Current firmware numbers every sample, so samples the phone missed (Bluetooth notifications can get
+// dropped when they arrive fast) are asked for again, and each sample is placed at its true time.
 async function loadHistory(log) {
   let ch;
   try { ch = await log.getCharacteristic(u(8)); } catch (e) { console.warn('No history on this firmware'); return; }
-  const rows = [], raw = []; let endAt = 0;
-  await new Promise(async resolve => {
-    // Up to 10 minutes (1200 samples) can take several seconds, so only give up
-    // after 4 s with no packets at all, not after a fixed total time.
-    let timer = setTimeout(done, 4000);
-    const kick = () => { clearTimeout(timer); timer = setTimeout(done, 4000); };
-    function done(end) {
-      clearTimeout(timer);
-      ch.removeEventListener('characteristicvaluechanged', onPkt);
-      if (!end && raw.length) { // timed out before the end packet: guess the format from the samples
-        const fresh = !raw.every(r => r.getUint8(0) === 1);
-        raw.forEach(r => rows.push(decode(r, fresh)));
+  const raw = [];          // DataViews of the current pass, in arrival order
+  let waiter = null;       // resolves with the end packet (or null on timeout) for the current pass
+  let timer = null;
+  const kick = () => { clearTimeout(timer); timer = setTimeout(() => finish(null), 4000); };
+  function finish(end) { clearTimeout(timer); if (waiter) { const w = waiter; waiter = null; w(end); } }
+  function onPkt(e) {
+    const src = e.target.value;
+    const v = new DataView(src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength));
+    kick();
+    if (v.byteLength === 20) {
+      raw.push(v);
+      if (raw.length % 20 === 0) setStatus(`Loading saved readings… ${(raw.length / 120).toFixed(1)} of up to 10 min`);
+      return;
+    }
+    if ((v.byteLength === 5 || v.byteLength === 7 || v.byteLength === 11) && v.getUint8(0) === 2) {
+      finish({ at: performance.now() / 1000, len: v.byteLength, n: v.getUint16(1, true), iv: v.getUint16(3, true),
+               age: v.byteLength >= 7 ? v.getUint16(5, true) : 0, newest: v.byteLength === 11 ? v.getUint32(7, true) : null });
+    }
+  }
+  // one request/response round: write the request, collect packets until the end packet
+  async function pass(req) {
+    raw.length = 0;
+    const got = new Promise(r => { waiter = r; });
+    kick();
+    try { await ch.writeValue(req); } catch (e) { console.warn('History request failed', e); finish(null); }
+    const end = await got;
+    return { end, pkts: raw.slice() };
+  }
+  // Older firmware layouts (no sample numbers)
+  function decodeOld(v, fresh) {
+    if (fresh) return { temp: v.getInt16(0, true) / 100, hum: v.getUint16(2, true) / 100, press: 500 + v.getUint16(4, true) / 100,
+      a: [6, 8, 10].map(o => v.getInt16(o, true) / 1000), g: [12, 14, 16].map(o => v.getInt16(o, true) / 10), sound: v.getUint16(18, true) };
+    return { temp: v.getInt16(1, true) / 100, hum: v.getUint8(3) / 2, press: v.getUint16(4, true) / 10,
+      a: [6, 8, 10].map(o => v.getInt16(o, true) / 1000), g: [12, 14, 16].map(o => v.getInt16(o, true) / 10), sound: v.getUint16(18, true) };
+  }
+  // Current layout: byte 18 = sound (log code), byte 19 = low 8 bits of the sample number
+  function decodeNew(v) {
+    return { temp: v.getInt16(0, true) / 100, hum: v.getUint16(2, true) / 100, press: 500 + v.getUint16(4, true) / 100,
+      a: [6, 8, 10].map(o => v.getInt16(o, true) / 1000), g: [12, 14, 16].map(o => v.getInt16(o, true) / 10),
+      sound: Math.round(Math.pow(10, v.getUint8(18) / 50) - 1) };
+  }
+  // Give each packet of a pass its full sample number, working back from the last one sent.
+  // `top` is one past the highest number this pass could contain. Gaps of under 256 samples are fine.
+  function number(pkts, top, into) {
+    let next = top;
+    for (let i = pkts.length - 1; i >= 0; i--) {
+      const seq = pkts[i].getUint8(19);
+      const back = (((next - 1 - seq) % 256) + 256) % 256;
+      const idx = next - 1 - back;
+      if (!into.has(idx)) into.set(idx, decodeNew(pkts[i]));
+      next = idx;
+    }
+  }
+
+  ch.addEventListener('characteristicvaluechanged', onPkt);
+  try { await ch.startNotifications(); } catch (e) { console.warn('History notifications failed', e); }
+  let placed = [];     // [{ t, r }]
+  try {
+    const first = await pass(new Uint8Array([1]));
+    const end = first.end;
+    if (end && end.len === 11) {
+      const rows = new Map();
+      const newest = end.newest, oldest = newest - end.n + 1;
+      number(first.pkts, newest + 1, rows);
+      // ask again for whatever went missing, a few rounds at most
+      for (let round = 0; round < 4; round++) {
+        const gaps = [];
+        for (let i = oldest; i <= newest; i++) {
+          if (rows.has(i)) continue;
+          // merge gaps that are close together: re-sending a few good samples is cheaper than an extra round trip
+          const g = gaps[gaps.length - 1];
+          if (g && i - (g[0] + g[1]) <= 12) g[1] = i - g[0] + 1; else gaps.push([i, 1]);
+        }
+        if (!gaps.length) break;
+        console.log(`History: ${rows.size} of ${end.n} arrived, asking again for ${gaps.length} gap(s)`);
+        setStatus(`Loading saved readings… filling ${gaps.reduce((s, g) => s + g[1], 0)} missed`);
+        for (const [start, count] of gaps) {
+          const req = new Uint8Array(7); const dvq = new DataView(req.buffer);
+          dvq.setUint8(0, 3); dvq.setUint32(1, start, true); dvq.setUint16(5, count, true);
+          const r = await pass(req);
+          if (!r.end) break;
+          number(r.pkts, start + count, rows);
+        }
       }
-      if (!rows.length) { Object.keys(hist).forEach(draw); return resolve(); }
-      // The Nano's stored minute replaces whatever was on screen from the last connection,
-      // so old and new samples never overlap. Newest stored sample is `age` ms old
-      // (sent by newer firmware; otherwise assume it was just taken).
-      Object.keys(hist).forEach(k => { hist[k] = []; });
+      const tNewest = end.at - end.age / 1000, iv = end.iv / 1000;
+      placed = [...rows.entries()].filter(([i]) => i >= oldest && i <= newest).sort((x, y) => x[0] - y[0])
+        .map(([i, r]) => ({ t: tNewest - (newest - i) * iv, r }));
+      console.log(`History: placed ${placed.length} of ${end.n} samples`);
+    } else {
+      // older firmware: no numbers, so assume nothing was lost and space them evenly
+      const fresh = end ? end.len === 7 : !first.pkts.every(r => r.getUint8(0) === 1);
+      const rows = first.pkts.filter(r => fresh || r.getUint8(0) === 1).map(r => decodeOld(r, fresh));
       const iv = end && end.iv ? end.iv / 1000 : 0.5;
-      const newest = (end ? endAt : performance.now() / 1000) - (end && end.age ? end.age / 1000 : 0);
-      rows.forEach((r, i) => {
-        const t = newest - (rows.length - 1 - i) * iv;
-        const put = (k, ...v) => (hist[k] ||= []).push({ t, v });
-        put('temp', r.temp * 9 / 5 + 32); put('hum', r.hum); put('press', r.press); put('alti', toFt(r.press));
-        put('accel', ...r.a); put('gyro', ...r.g); put('sound', r.sound);
-      });
-      Object.keys(hist).forEach(draw);
-      resolve();
+      const tNewest = (end ? end.at : performance.now() / 1000) - (end && end.age ? end.age / 1000 : 0);
+      placed = rows.map((r, i) => ({ t: tNewest - (rows.length - 1 - i) * iv, r }));
     }
-    // Two firmware formats. Old: 20-byte sample starting with 0x01, 5-byte end packet.
-    // New: 20-byte sample with no type byte, 7-byte end packet (adds age of newest sample).
-    // Samples are buffered raw and decoded once the end packet says which format it is.
-    function decode(v, fresh) {
-      if (fresh) return {
-        temp: v.getInt16(0, true) / 100, hum: v.getUint16(2, true) / 100, press: 500 + v.getUint16(4, true) / 100,
-        a: [6, 8, 10].map(o => v.getInt16(o, true) / 1000),
-        g: [12, 14, 16].map(o => v.getInt16(o, true) / 10),
-        sound: v.getUint16(18, true)
-      };
-      return {
-        temp: v.getInt16(1, true) / 100, hum: v.getUint8(3) / 2, press: v.getUint16(4, true) / 10,
-        a: [6, 8, 10].map(o => v.getInt16(o, true) / 1000),
-        g: [12, 14, 16].map(o => v.getInt16(o, true) / 10),
-        sound: v.getUint16(18, true)
-      };
-    }
-    function onPkt(e) {
-      const src = e.target.value;
-      const v = new DataView(src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength));
-      kick();
-      if (v.byteLength === 20) {
-        raw.push(v);
-        if (raw.length % 20 === 0) setStatus(`Loading saved readings… ${Math.round(raw.length / 2 / 60 * 10) / 10} of up to 10 min`);
-        return;
-      }
-      if ((v.byteLength === 5 || v.byteLength === 7) && v.getUint8(0) === 2) {
-        endAt = performance.now() / 1000;
-        const fresh = v.byteLength === 7;
-        raw.forEach(r => { if (fresh || r.getUint8(0) === 1) rows.push(decode(r, fresh)); });
-        return done({ n: v.getUint16(1, true), iv: v.getUint16(3, true), age: fresh ? v.getUint16(5, true) : 0 });
-      }
-    }
-    try {
-      ch.addEventListener('characteristicvaluechanged', onPkt);
-      await ch.startNotifications();
-      await ch.writeValue(new Uint8Array([1]));
-    } catch (e) { console.warn('History request failed', e); done(); }
-  });
+  } finally {
+    ch.removeEventListener('characteristicvaluechanged', onPkt);
+  }
+  if (!placed.length) { Object.keys(hist).forEach(draw); return; }
+  // The Nano's stored history replaces whatever was on screen from the last connection
+  Object.keys(hist).forEach(k => { hist[k] = []; });
+  for (const { t, r } of placed) {
+    const put = (k, ...v) => (hist[k] ||= []).push({ t, v });
+    put('temp', r.temp * 9 / 5 + 32); put('hum', r.hum); put('press', r.press); put('alti', toFt(r.press));
+    put('accel', ...r.a); put('gyro', ...r.g); put('sound', r.sound);
+  }
+  Object.keys(hist).forEach(draw);
 }
 
 $('lvlzero').addEventListener('click', () => {
